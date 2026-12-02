@@ -113,6 +113,111 @@ async def test_exact_url_orphan_merges_source_without_new_download(plugin, rule)
     plugin.test_send.assert_not_called()
 
 
+@pytest.fixture
+def host_writer():
+    from module.database.combine import async_session_factory
+    from sqlalchemy import event
+
+    engine = async_session_factory.kw["bind"]
+
+    def short_timeout(connection, _):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA busy_timeout=20")
+        cursor.close()
+
+    event.listen(engine.sync_engine, "connect", short_timeout)
+    writer = sqlite3.connect(engine.url.database, isolation_level=None)
+    writer.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield writer
+    finally:
+        writer.close()
+        event.remove(engine.sync_engine, "connect", short_timeout)
+
+
+async def test_scheduled_noop_never_takes_host_write_lock(plugin, rule, host_writer):
+    from module.database import Database
+
+    unrelated = release()
+    unrelated.name = unrelated.name.replace("Example Show", "Unrelated Show")
+    async with Database() as db:
+        db.add(unrelated)
+        await db.commit()
+
+    host_writer.execute("BEGIN IMMEDIATE")
+    try:
+        assert await plugin.replay_task().run() == {"sent": 0, "held": 0}
+        assert host_writer.execute("SELECT bangumi_id FROM torrent").fetchone() == (None,)
+    finally:
+        host_writer.execute("ROLLBACK")
+
+
+async def test_scheduled_busy_ticks_defer_and_repair_after_release(
+    plugin, rule, host_writer, caplog
+):
+    from module.database import Database
+
+    orphan = release()
+    async with Database() as db:
+        db.add(orphan)
+        await db.commit()
+    run = plugin.replay_task().run
+    host_writer.execute("BEGIN IMMEDIATE")
+    try:
+        with caplog.at_level("INFO"):
+            for _ in range(5):
+                assert (await run())["deferred"] is True
+        assert '"state": "deferred"' in caplog.text
+        assert host_writer.execute("SELECT bangumi_id FROM torrent").fetchone() == (None,)
+        assert not await plugin.store.candidates(rule.id)
+    finally:
+        host_writer.execute("ROLLBACK")
+
+    assert await run() == {"sent": 0, "held": 1}
+    async with Database() as db:
+        assert (await db.torrent.search(orphan.id)).bangumi_id == rule.id
+    assert (await plugin.store.candidates(rule.id))[0]["first_seen"] == 0
+    plugin.test_send.assert_not_called()
+
+
+async def test_replay_surfaces_unrelated_operational_errors(plugin, monkeypatch):
+    from module.database import Database
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+
+    async def invalid_query(**_):
+        async with Database() as db:
+            await db.session.execute(text("SELECT * FROM missing_test_table"))
+
+    monkeypatch.setattr(plugin.bridge, "sync_history", invalid_query)
+    with pytest.raises(OperationalError, match="no such table"):
+        await plugin.replay_task().run()
+
+
+async def test_orphan_rechecks_current_filter_after_preflight(plugin, rule, monkeypatch):
+    from module.database import Database
+
+    orphan = release(2, "AVC")
+    async with Database() as db:
+        db.add(orphan)
+        await db.commit()
+    begin_write = Database.begin_write
+
+    async def exclude_before_write(db):
+        async with Database() as concurrent:
+            stored = await concurrent.bangumi.search_id(rule.id)
+            stored.filter = "AVC"
+            concurrent.add(stored)
+            await concurrent.commit()
+        await begin_write(db)
+
+    monkeypatch.setattr(Database, "begin_write", exclude_before_write)
+    assert not (await plugin.bridge.repair_orphans())["repaired"]
+    async with Database() as db:
+        assert (await db.torrent.search(orphan.id)).bangumi_id is None
+    assert not await plugin.store.candidates(rule.id)
+
+
 async def test_unfiltered_dedup_and_v2_priority(plugin, rule):
     t1 = release(1)
     t2 = release(1, url="magnet:?v2")

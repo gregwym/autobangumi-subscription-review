@@ -13,8 +13,11 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import replace
+
+from sqlalchemy.exc import OperationalError
 
 from .audit import Audit, traced
 from .batch import (
@@ -33,6 +36,15 @@ from .policy import fingerprint
 from .versions import version_traits
 
 PROVIDER = "subscription-review-qbittorrent"
+
+
+def sqlite_busy(error):
+    cause = error.orig if isinstance(error, OperationalError) else error
+    code = getattr(cause, "sqlite_errorcode", 0) or 0
+    return isinstance(cause, sqlite3.OperationalError) and code & 0xFF in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
 
 
 class Bridge40:
@@ -923,27 +935,59 @@ class Bridge40:
                 )
         return rows
 
+    async def orphan_actions(self, db, known, ids):
+        from module.rss.engine import RSSEngine
+
+        orphans = [
+            torrent
+            for torrent in await db.torrent.search_orphans()
+            if ids is None or torrent.id in ids
+        ]
+        if not orphans:
+            return []
+        rules = await db.bangumi.search_all()
+        active = {r.id for r in rules if not r.deleted}
+        downloads_by_url = {}
+        for row in await db.torrent.search_all():
+            if row.downloaded and row.bangumi_id in active:
+                downloads_by_url.setdefault(row.url, row)
+        actions = []
+        engine = RSSEngine(db)
+        for torrent in orphans:
+            duplicate = downloads_by_url.get(torrent.url)
+            if duplicate and not torrent.downloaded:
+                actions.append((torrent, duplicate, None))
+                continue
+            if (
+                torrent.downloaded
+                and torrent.url not in known
+                and parsed_batch(torrent.name) is None
+            ):
+                continue
+            rule = self.select_rule(engine, torrent, rules)
+            if rule and not rule.archived:
+                actions.append((torrent, None, rule))
+        return actions
+
     async def repair_orphans(self, ids=None):
         from module.database import Database
-        from module.rss.engine import RSSEngine
 
         fixed, merged, backup = [], [], None
         async with self.lock:
             known = {c["url"] for c in await self.store.candidates()}
             async with Database() as db:
+                planned = {
+                    torrent.id for torrent, _, _ in await self.orphan_actions(db, known, ids)
+                }
+            if not planned:
+                return {"repaired": fixed, "merged": merged, "backup": backup}
+
+            async with Database() as db:
                 await db.begin_write()
-                rules = await db.bangumi.search_all()
-                active = {r.id for r in rules if not r.deleted}
-                downloads_by_url = {}
-                for row in await db.torrent.search_all():
-                    if row.downloaded and row.bangumi_id in active:
-                        downloads_by_url.setdefault(row.url, row)
-                engine = RSSEngine(db)
-                for torrent in await db.torrent.search_orphans():
-                    if ids is not None and torrent.id not in ids:
-                        continue
-                    duplicate = downloads_by_url.get(torrent.url)
-                    if duplicate and not torrent.downloaded:
+                # AB may commit changes between the read-only check and this
+                # transaction. Re-match the selected rows using current data.
+                for torrent, duplicate, rule in await self.orphan_actions(db, known, planned):
+                    if duplicate:
                         if backup is None:
                             backup = str(await asyncio.to_thread(self.maintenance().backup))
                         if duplicate.rss_id is None:
@@ -952,17 +996,9 @@ class Bridge40:
                         await db.session.delete(torrent)
                         merged.append({"removed": torrent.id, "kept": duplicate.id})
                         continue
-                    if (
-                        torrent.downloaded
-                        and torrent.url not in known
-                        and parsed_batch(torrent.name) is None
-                    ):
-                        continue
-                    rule = engine.match_torrent(torrent, rules)
-                    if not rule or rule.archived:
-                        continue
                     # Already persisted by AB. If the plugin has no original
                     # observation time, don't treat it as new for future-only rules.
+                    torrent.bangumi_id = rule.id
                     await self.capture(rule, torrent, first_seen=0)
                     if torrent.downloaded:
                         await self.store.seed(
@@ -988,9 +1024,16 @@ class Bridge40:
     @traced("maintenance.queue", quiet=True)
     async def replay(self):
         async with self.replay_lock:
-            await self.sync_history(inspect_files=True)
-            repairs = await self.repair_orphans()
-            result = await self._replay()
+            try:
+                await self.sync_history(inspect_files=True)
+                repairs = await self.repair_orphans()
+                result = await self._replay()
+            except (OperationalError, sqlite3.OperationalError) as error:
+                if not sqlite_busy(error):
+                    raise
+                reason = "SQLite 正忙，下一轮继续处理审核队列"
+                self.audit.periodic("maintenance.queue", state="deferred", reason=reason)
+                return {"deferred": True, "reason": reason}
             self.audit.periodic(
                 "maintenance.queue",
                 **result,
