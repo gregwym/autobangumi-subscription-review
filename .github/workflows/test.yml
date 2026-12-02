@@ -23,6 +23,9 @@ jobs:
         env:
           AB_SOURCE: ${{ github.workspace }}/ab
         run: ../ab/backend/.venv/bin/python -m pytest -q
+      - name: Version confirmation UI tests
+        working-directory: plugin
+        run: node --test tests/test_web.mjs
       - name: Validate and package
         working-directory: plugin
         env:

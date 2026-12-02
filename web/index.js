@@ -8,6 +8,11 @@ function rules(host) {
   }
   return cachedRules;
 }
+function errorMessage(error) {
+  // AB's plugin API rejects with an ApiError object, which may have no .message.
+  return [error?.detail, error?.msg_zh, error?.message, error?.msg_en, error]
+    .find(value => typeof value === 'string' && value.trim()) || '请求失败，请重试。';
+}
 const css = `
 :host{display:block;color:var(--ab-color-text,#292d36);font:14px/1.5 system-ui}
 *{box-sizing:border-box}button,input,textarea,select{font:inherit;color:inherit}
@@ -117,7 +122,7 @@ class Detail extends HTMLElement {
   }
   disconnectedCallback() {clearTimeout(this.timer); this.serial = (this.serial || 0) + 1;}
   invalidate() {this.serial = (this.serial || 0) + 1; this.token = null; this.$('approve').disabled = true;}
-  error(e) {this.$('message').textContent = e.message || String(e); this.$('message').className = 'error';}
+  error(e) {this.$('message').textContent = errorMessage(e); this.$('message').className = 'error';}
   async load() {
     this.invalidate(); const serial = this.serial;
     clearTimeout(this.timer);
@@ -200,14 +205,15 @@ class Detail extends HTMLElement {
     if (!this.isConnected || this.data !== data) return;
     for (const [id, row] of rows) renderSwarm(row.container, observations[id], row.kind);
   }
-  schedule() {
+  schedule(afterConflict = false) {
     if (!this.data || this.data.needs_sync) return;
     this.invalidate(); clearTimeout(this.timer);
     this.$('exclude').disabled = this.unfiltered && !this.$('custom').checked;
-    this.$('message').className = ''; this.$('message').textContent = '正在检查匹配集数…';
-    this.timer = setTimeout(() => this.preview(), 250);
+    this.$('message').className = '';
+    this.$('message').textContent = afterConflict ? '原预览已失效，正在重新检查…' : '正在检查匹配集数…';
+    this.timer = setTimeout(() => this.preview(afterConflict), 250);
   }
-  async preview() {
+  async preview(afterConflict = false) {
     const serial = this.serial;
     const terms = id => this.$(id).value.split('\n').map(s => s.trim()).filter(Boolean);
     const body = {exclude:terms('exclude'), mode:this.$('mode').querySelector('input:checked').value, from_episode:Number(this.$('episode').value)};
@@ -223,9 +229,10 @@ class Detail extends HTMLElement {
       const counts = result.download_counts;
       const breakdown = [[counts?.single, '单集'], [counts?.batch, '合集'], [counts?.feature, '单片']]
         .filter(([count]) => count).map(([count, label]) => `${count} 个${label}`).join('、');
-      this.$('message').textContent = body.mode === 'future'
+      const summary = body.mode === 'future'
         ? '仅下载确认后匹配的新发布。已有候选不会补下。'
-        : `将下载 ${result.will_download} 个资源${breakdown ? `（${breakdown}）` : ''}。已下载的同版本资源会跳过。`;
+        : `将下载 ${result.will_download} 个资源${breakdown ? `（${breakdown}）` : ''}。已有投递记录的同版本资源会跳过。`;
+      this.$('message').textContent = (afterConflict ? '已重新预览，请核对后再保存。' : '') + summary;
       this.$('matches').replaceChildren();
       for (const item of result.items.slice(0,500)) {const row = document.createElement('div'); row.className = 'match'; row.textContent = `${item.name} · ${item.reason || '将下载'}`; this.$('matches').append(row);}
     } catch (e) {if (serial === this.serial) this.error(e);}
@@ -233,12 +240,17 @@ class Detail extends HTMLElement {
   async mutate(action, body) {
     if (this.busy) return;
     this.busy = true; this.invalidate(); this.$('hold').disabled = true;
+    let refreshPreview = false;
     try {
       await this.host.api.post(`rules/${this.rid}/${action}`, body);
       invalidateRules(); this.host.toast(action === 'hold' ? '已暂停这部番的新下载' : '已保存下载版本', 'info');
       await this.load();
-    } catch (e) {this.error(e);}
+    } catch (e) {
+      refreshPreview = action === 'approve' && e?.status === 409 && errorMessage(e).endsWith('请重新预览');
+      if (!refreshPreview) this.error(e);
+    }
     finally {this.busy = false; this.$('hold').disabled = false;}
+    if (refreshPreview && this.isConnected) this.schedule(true);
   }
 }
 class Settings extends HTMLElement {
