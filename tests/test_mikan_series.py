@@ -401,3 +401,86 @@ def test_movie_card_exposes_explicit_feature_only_and_requires_a_version(rule):
         assert not Bridge40.parsed_data(rule, f"[Group] {label} [1080p]")["feature"]
     rule.episode_type = "episode"
     assert not Bridge40.parsed_data(rule, name)["feature"]
+
+
+async def test_orphans_recover_a_stale_binding_for_an_empty_dedicated_rule(
+    plugin, rule, monkeypatch
+):
+    from module.database import Database
+    from module.models import Bangumi
+
+    from review_gate import mikan_series
+
+    gate = plugin.bridge.mikan
+    release = torrent(91, "[Group] Example Show - 17 [1080p HEVC]")
+    old_release = torrent(92, "[Group] Example Show - 16 [1080p HEVC]")
+    first_release = torrent(93, "[Group] Example Show - 01 [1080p HEVC]")
+    metadata = {release.homepage: 23, old_release.homepage: 23, first_release.homepage: 17}
+    monkeypatch.setattr(mikan_series, "fetch_series", AsyncMock(side_effect=metadata.__getitem__))
+    async with Database() as db:
+        rule.title_raw = "Example Show"
+        rule.rss_link = "https://mikanani.me/RSS/Bangumi?bangumiId=23&subgroupid=5"
+        first = Bangumi(
+            official_title="Example Show",
+            title_raw=rule.title_raw,
+            season=rule.season,
+            group_name=rule.group_name,
+            rss_link="https://mikanani.me/RSS/Search?searchstr=Example",
+        )
+        db.add(first)
+        await db.session.flush()
+        db.add(rule)
+        await db.session.flush()
+        old_release.bangumi_id = first.id
+        old_release.downloaded = True
+        first_release.bangumi_id = first.id
+        first_release.downloaded = True
+        db.add(old_release)
+        db.add(first_release)
+        db.add(release)
+        await db.commit()
+
+    await plugin.store.register(plugin.bridge.rule_data(rule))
+    await gate.bind(rule, 41)
+    await gate.bind(first, 0)
+    for page in metadata:
+        await gate.resolve(page)
+    [before] = await plugin.bridge.orphan_records()
+    assert not before["repairable"] and before["rule_id"] is None
+
+    await plugin.bridge.sync_history()
+    assert gate.identity(rule) == 23
+    assert gate.identity(first) == 0
+    [diagnosis] = await plugin.bridge.orphan_records()
+    assert diagnosis["repairable"] and diagnosis["rule_id"] == rule.id
+    recovered = await plugin.bridge.repair_orphans()
+    assert recovered["repaired"] == [release.id]
+    assert not (await plugin.bridge.repair_orphans())["repaired"]
+    [candidate] = await plugin.store.candidates(rule.id)
+    assert candidate["episode"] == 17 and candidate["status"] == "held"
+    assert json.loads(candidate["episode_key"])[-1] == 23
+    assert (await plugin.store.rules(rule.id))[0]["policy"] is None
+    async with Database() as db:
+        rows = {row.id: row for row in await db.torrent.search_all()}
+        assert rows[old_release.id].bangumi_id == first.id
+        assert rows[old_release.id].downloaded
+    plugin.test_send.assert_not_called()
+
+
+@pytest.mark.parametrize("has_policy", [True, False])
+async def test_stale_binding_is_preserved_when_the_rule_has_a_policy_or_candidates(
+    plugin, rule, has_policy
+):
+    from review_gate.policy import Policy
+
+    gate = plugin.bridge.mikan
+    rule.rss_link = "https://mikanani.me/RSS/Bangumi?bangumiId=23"
+    await plugin.store.register(plugin.bridge.rule_data(rule))
+    await gate.bind(rule, 41)
+    retained = []
+    if has_policy:
+        await plugin.store.set_policy(rule.id, Policy(unfiltered=True), 0)
+    else:
+        retained.append({"rule_id": rule.id, "url": "https://example.test/other.torrent"})
+    await gate.observe({rule.id: rule}, [], False, retained)
+    assert gate.identity(rule) == 41

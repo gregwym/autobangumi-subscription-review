@@ -905,7 +905,7 @@ class Bridge40:
         async with Database() as db:
             rules = await db.bangumi.search_all()
             for t in await db.torrent.search_orphans():
-                rule = self.match_rule(t.name, rules)
+                rule = self.mikan.match(t, rules, self.match_rule, self.file_ranges)
                 excluded = self.exclusion_check(rule.filter if rule else None)(t.name)
                 repairable = False
                 if excluded:

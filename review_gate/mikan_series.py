@@ -56,6 +56,15 @@ def feed_series(url):
         return None
 
 
+def dedicated_rule_series(rule):
+    ids = {
+        series
+        for url in (getattr(rule, "rss_link", "") or "").split(",")
+        if (series := feed_series(url))
+    }
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
 def page_series(data, expected_hash=None):
     soup = BeautifulSoup(data, "html.parser")
     links = soup.select("p.bangumi-title a[href]")
@@ -186,6 +195,24 @@ class MikanSeries:
                 rows[candidate["rule_id"]].append(
                     release_page(candidate["url"], candidate.get("homepage"))
                 )
+        # A rule without releases or an approval has no competing user or
+        # history evidence. Repair a stale positive binding from its explicit
+        # subscription before orphan matching. Preserve ambiguous legacy bindings.
+        stale = [
+            (rule, series)
+            for rid, rule in rules.items()
+            if rid not in rows
+            and not rule.archived
+            and (series := dedicated_rule_series(rule))
+            and self.identity(rule) not in (None, 0, series)
+        ]
+        if stale:
+            states = {r["id"]: r for r in await self.store.rules()}
+            for rule, series in stale:
+                state = states.get(rule.id)
+                if not state or (state["state"] == "pending" and state["policy"] is None):
+                    await self.bind(rule, series)
+
         rows[None].extend(self.pending_pages)
         card_counts = Counter(
             (r.official_title, r.season) for r in rules.values() if not r.archived
@@ -307,12 +334,7 @@ class MikanSeries:
             # Accept a classified release into its dedicated single-series rule
             # even before any torrent history exists. Keep persisted dedup keys
             # unchanged until observe() verifies the rule's history.
-            ids = {
-                sid
-                for url in (getattr(rule, "rss_link", "") or "").split(",")
-                if (sid := feed_series(url))
-            }
-            return ids == {series}
+            return dedicated_rule_series(rule) == series
 
         return [r for r in rules if not r.deleted and identifies(r)]
 
