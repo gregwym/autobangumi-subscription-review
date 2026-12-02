@@ -7,7 +7,7 @@ import pytest
 from review_gate.batch import parse_review_release
 from review_gate.file_batch import episode_range, numbered_title_aliases
 from review_gate.mikan_series import page_series, release_page
-from review_gate.policy import Policy
+from review_gate.policy import Policy, fingerprint
 from review_gate.versions import variants
 
 
@@ -211,7 +211,17 @@ async def test_duplicate_cards_and_review_only_candidates_get_backfilled_first(
 
     monkeypatch.setattr(mikan_series, "fetch_series", fetch)
     await series.observe(
-        rules, rows, True, [{"rule_id": 9, "url": extra.url, "homepage": extra.homepage}]
+        rules,
+        rows,
+        True,
+        [
+            {
+                "rule_id": 9,
+                "url": extra.url,
+                "homepage": extra.homepage,
+                "rule_fingerprint": fingerprint(plugin.bridge.rule_data(rules[9])),
+            }
+        ],
     )
     assert set(seen[:3]) == {rows[8].homepage, rows[9].homepage, extra.homepage}
     assert len(seen) == 6 and extra.url not in series.owners
@@ -441,7 +451,7 @@ async def test_orphans_recover_a_stale_binding_for_an_empty_dedicated_rule(
         await db.commit()
 
     await plugin.store.register(plugin.bridge.rule_data(rule))
-    await gate.bind(rule, 41)
+    gate.rules[rule.id] = (fingerprint(plugin.bridge.rule_data(rule)), 41)
     await gate.bind(first, 0)
     for page in metadata:
         await gate.resolve(page)
@@ -476,11 +486,75 @@ async def test_stale_binding_is_preserved_when_the_rule_has_a_policy_or_candidat
     gate = plugin.bridge.mikan
     rule.rss_link = "https://mikanani.me/RSS/Bangumi?bangumiId=23"
     await plugin.store.register(plugin.bridge.rule_data(rule))
-    await gate.bind(rule, 41)
+    gate.rules[rule.id] = (fingerprint(plugin.bridge.rule_data(rule)), 41)
     retained = []
     if has_policy:
         await plugin.store.set_policy(rule.id, Policy(unfiltered=True), 0)
     else:
-        retained.append({"rule_id": rule.id, "url": "https://example.test/other.torrent"})
+        retained.append(
+            {
+                "rule_id": rule.id,
+                "url": "https://example.test/other.torrent",
+                "rule_fingerprint": fingerprint(plugin.bridge.rule_data(rule)),
+            }
+        )
     await gate.observe({rule.id: rule}, [], False, retained)
     assert gate.identity(rule) == 41
+
+
+@pytest.mark.parametrize("dedicated", [False, True])
+async def test_reused_rule_does_not_inherit_the_previous_release_identity(
+    plugin, rule, monkeypatch, dedicated
+):
+    from module.database import Database
+    from module.rss import RSSEngine
+
+    from review_gate import mikan_series
+
+    old = torrent(91, "[Group] Previous Work - 01 [1080p]")
+    monkeypatch.setattr(mikan_series, "fetch_series", AsyncMock(return_value=41))
+    gate = plugin.bridge.mikan
+    await gate.resolve(old.homepage)
+    rule.official_title = "Previous Work"
+    await plugin.bridge.capture(rule, old)
+    await gate.bind(rule, 41)
+
+    rule.official_title = "Different Work"
+    rule.title_raw = "Different Work"
+    if dedicated:
+        rule.rss_link = "https://mikanani.me/RSS/Bangumi?bangumiId=23"
+    async with Database() as db:
+        db.add(rule)
+        await db.commit()
+    await plugin.bridge.sync_history()
+    assert gate.identity(rule) is None
+    assert RSSEngine(None).match_torrent(old, [rule]) is None
+    assert not await plugin.store.candidates(rule.id)
+
+
+async def test_dedicated_feed_rejects_conflicting_verified_release_metadata(
+    plugin, rule, monkeypatch
+):
+    from module.database import Database
+    from module.models import RSSItem
+    from module.rss import RSSEngine
+    from module.rss.analyser import RSSAnalyser
+
+    from review_gate import mikan_series
+
+    rule.rss_link = "https://mikanani.me/RSS/Bangumi?bangumiId=23"
+    gate = plugin.bridge.mikan
+    wrong = torrent(91, "[Group] Example Show - 17 [1080p]")
+    wrong.bangumi_id = rule.id
+    gate.owners[wrong.url] = rule.id
+    monkeypatch.setattr(mikan_series, "fetch_series", AsyncMock(return_value=41))
+    await gate.resolve(wrong.homepage)
+    await gate.observe({rule.id: rule}, [wrong], False)
+    assert gate.identity(rule) is None
+    assert not await plugin.bridge.valid_dispatch_rule(wrong, rule)
+    assert RSSEngine(None).match_torrent(wrong, [rule]) is None
+
+    async with Database() as db:
+        rss = RSSItem(url=rule.rss_link, aggregate=True)
+        assert await gate.discover(RSSAnalyser(), rss, RSSEngine(db), wrong, 41)
+        assert [row.id for row in await db.bangumi.search_all()] == [rule.id]

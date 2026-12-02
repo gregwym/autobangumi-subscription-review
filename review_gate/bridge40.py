@@ -31,7 +31,7 @@ from .batch import (
 )
 from .feature import confirmed_features, dedicated_feed
 from .file_batch import FileBatches, numbered_title_aliases
-from .mikan_series import TORRENT, MikanSeries, episode_hash, release_page
+from .mikan_series import TORRENT, MikanSeries, dedicated_rule_series, episode_hash, release_page
 from .policy import fingerprint
 from .versions import version_traits
 
@@ -362,7 +362,9 @@ class Bridge40:
         key = episode_hash(page)
         series = self.mikan.pages.get(key)
         binding = self.mikan.identity(rule)
-        if series and binding is not None and binding != series:
+        if series and (
+            binding not in (None, series) or dedicated_rule_series(rule) not in (None, series)
+        ):
             return False
         if self.mikan.unlisted_until.get(key, 0) > time.monotonic():
             async with Database() as db:

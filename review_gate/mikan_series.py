@@ -171,6 +171,10 @@ class MikanSeries:
         return None
 
     async def bind(self, rule, series):
+        # A verified release from another show cannot replace an explicit feed.
+        declared = dedicated_rule_series(rule)
+        if series and declared is not None and declared != series:
+            return
         value = fingerprint(self.rule_data(rule)), series
         if self.rules.get(rule.id) != value:
             await self.store.call(
@@ -190,11 +194,19 @@ class MikanSeries:
         self.owners = {url: next(iter(ids)) for url, ids in owners.items() if len(ids) == 1}
         # A merge checks all releases, including review-only candidates. Their
         # URLs contribute evidence but cannot replace the host's canonical owner.
+        current_fingerprints = {
+            rid: fingerprint(self.rule_data(rule)) for rid, rule in rules.items()
+        }
+        retained = [
+            candidate
+            for candidate in retained
+            if candidate["rule_id"] in current_fingerprints
+            and candidate.get("rule_fingerprint") == current_fingerprints[candidate["rule_id"]]
+        ]
         for candidate in retained:
-            if candidate["rule_id"] in rules:
-                rows[candidate["rule_id"]].append(
-                    release_page(candidate["url"], candidate.get("homepage"))
-                )
+            rows[candidate["rule_id"]].append(
+                release_page(candidate["url"], candidate.get("homepage"))
+            )
         # A rule without releases or an approval has no competing user or
         # history evidence. Repair a stale positive binding from its explicit
         # subscription before orphan matching. Preserve ambiguous legacy bindings.
@@ -329,12 +341,13 @@ class MikanSeries:
     def members(self, series, rules):
         def identifies(rule):
             known = self.identity(rule)
+            declared = dedicated_rule_series(rule)
             if known is not None:
-                return known == series
+                return known == series and declared in (None, series)
             # Accept a classified release into its dedicated single-series rule
             # even before any torrent history exists. Keep persisted dedup keys
             # unchanged until observe() verifies the rule's history.
-            return dedicated_rule_series(rule) == series
+            return declared == series
 
         return [r for r in rules if not r.deleted and identifies(r)]
 
@@ -352,7 +365,11 @@ class MikanSeries:
         if owner is not None:
             return True
         for rule in rules:
-            if rule.episode_type != item.episode_type or rule.season != item.season:
+            if rule.episode_type != item.episode_type:
+                continue
+            if not rule.deleted and dedicated_rule_series(rule) == series:
+                return True
+            if rule.season != item.season:
                 continue
             identity = self.identity(rule)
             if rule.deleted and identity == series:
@@ -392,7 +409,14 @@ class MikanSeries:
         if not members:
             # Legacy records keep their explicit host association during backfill.
             return match_title(
-                torrent.name, [r for r in rules if r.id == owner and self.identity(r) is None]
+                torrent.name,
+                [
+                    rule
+                    for rule in rules
+                    if rule.id == owner
+                    and self.identity(rule) is None
+                    and dedicated_rule_series(rule) in (None, series)
+                ],
             )
         _, release = parse_review_release(torrent.name)
         if not release:
@@ -416,6 +440,8 @@ class MikanSeries:
         from module.models import Bangumi
         from module.parser.analyser.tokenizer.result import ReleaseKind
 
+        if (declared := feed_series(rss.url)) is not None and declared != series:
+            return True  # Do not create a rule or fall back to title matching.
         normalized, release = parse_review_release(torrent.name)
         pack = bounded_batch(torrent.name, release)
         if not release or (not pack and release.release_kind is not ReleaseKind.SINGLE):
