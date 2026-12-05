@@ -764,7 +764,26 @@ class Bridge40:
 
     @reuse_parsed_releases
     async def sync_history(self, rid=None, *, inspect_files=False):
+        while not await self._sync_history(rid, inspect_files=inspect_files):
+            # The first pass already spent this tick's network budget.
+            inspect_files = False
+
+    async def _sync_history(self, rid, *, inspect_files):
         from module.database import Database
+
+        async def read_catalog():
+            async with Database() as db:
+                rules = await db.bangumi.search_all()
+                history = await db.torrent.search_all()
+                sources = {rss.id: dedicated_feed(rss.url) for rss in await db.rss.search_all()}
+            return rules, history, sources
+
+        def source_snapshot(rules, history, sources):
+            return (
+                {r.id: r.model_dump() for r in rules},
+                {t.id: t.model_dump() for t in history},
+                sources,
+            )
 
         started = checkpoint = time.monotonic()
         stages = {}
@@ -792,10 +811,8 @@ class Bridge40:
         mark("associations")
         stages["association_lock_wait"] = round(lock_wait, 3)
         stages["associations"] = round(max(0, stages["associations"] - lock_wait), 3)
-        async with Database() as db:
-            rules = await db.bangumi.search_all()
-            history = await db.torrent.search_all()
-            sources = {rss.id: dedicated_feed(rss.url) for rss in await db.rss.search_all()}
+        rules, history, sources = await read_catalog()
+        source = source_snapshot(rules, history, sources)
         by_id = {r.id: r for r in rules if not r.deleted}
         retained = await self.store.candidates()
         mark("catalog")
@@ -825,6 +842,16 @@ class Bridge40:
         mark("file_identification")
         async with self.lock:
             mark("write_lock_wait")
+            current = source_snapshot(*await read_catalog())
+            mark("source_check")
+            if current != source:
+                self.audit.emit(
+                    "history.sync.restart",
+                    rule_id=rid,
+                    seconds=round(time.monotonic() - started, 3),
+                    stages=stages,
+                )
+                return False
             retained = await self.store.candidates()
             self.features = {
                 key: value
@@ -911,6 +938,7 @@ class Bridge40:
                 writes=["plugin rules/candidates/episode identities"],
                 grants_approval=False,
             )
+        return True
 
     async def health(self):
         from module.conf import VERSION, settings
