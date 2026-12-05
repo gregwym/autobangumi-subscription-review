@@ -440,7 +440,7 @@ class Bridge40:
             return None
         return finalists[0]
 
-    async def repair_associations(self):
+    async def repair_associations(self, title=None):
         """Repair only unsent plugin candidates with an unambiguous exact-group match."""
         from module.database import Database
         from module.database.bangumi import _normalize_group_name
@@ -457,6 +457,11 @@ class Bridge40:
                     old = by_id.get(torrent.bangumi_id)
                     if (
                         torrent.downloaded
+                        or (
+                            title is not None
+                            and old
+                            and old.official_title.casefold().strip() != title
+                        )
                         or not old
                         or not candidate
                         or candidate["status"] != "held"
@@ -738,17 +743,39 @@ class Bridge40:
                 is None
             )
 
-    async def sync_history(self, *, inspect_files=False):
+    async def sync_history(self, rid=None, *, inspect_files=False):
         from module.database import Database
 
-        await self.repair_associations()
+        title = None
+        if rid is not None:
+            async with Database() as db:
+                target = await db.bangumi.search_id(rid)
+            stored = await self.store.rules(rid)
+            if target is None and not stored:
+                raise ValueError("番剧规则已不存在，请刷新")
+            title = (
+                (target.official_title if target else stored[0]["official_title"])
+                .casefold()
+                .strip()
+            )
+        await self.repair_associations(title)
         async with Database() as db:
             rules = await db.bangumi.search_all()
             history = await db.torrent.search_all()
             sources = {rss.id: dedicated_feed(rss.url) for rss in await db.rss.search_all()}
         by_id = {r.id: r for r in rules if not r.deleted}
         retained = await self.store.candidates()
+        # Series ownership needs the whole catalog; parsing and importing do not.
         await self.mikan.observe(by_id, history, inspect_files, retained)
+        related = None
+        if title is not None:
+            stored = await self.store.rules()
+            related = {r.id for r in rules if r.official_title.casefold().strip() == title} | {
+                r["id"] for r in stored if r["official_title"].casefold().strip() == title
+            }
+            by_id = {key: rule for key, rule in by_id.items() if key in related}
+            history = [t for t in history if t.bangumi_id in related]
+            retained = [c for c in retained if c["rule_id"] in related]
         records = [(t.bangumi_id, self.torrent_data(t)) for t in history] + [
             (c["rule_id"], c) for c in retained
         ]
@@ -758,8 +785,16 @@ class Bridge40:
         )
         async with self.lock:
             retained = await self.store.candidates()
-            self.features = {key: fingerprint(self.rule_data(by_id[key[0]])) for key in identified}
+            self.features = {
+                key: value
+                for key, value in self.features.items()
+                if related is not None and key[0] not in related
+            } | {key: fingerprint(self.rule_data(by_id[key[0]])) for key in identified}
             self.file_ranges = {
+                key: value
+                for key, value in self.file_ranges.items()
+                if related is not None and key[0] not in related
+            } | {
                 key: (fingerprint(self.rule_data(by_id[key[0]])), span)
                 for key, span in file_ranges.items()
             }
@@ -798,6 +833,10 @@ class Bridge40:
             stored = {r["id"]: r for r in await self.store.rules()}
             updates = []
             for c in await self.store.candidates():
+                if related is not None and c["rule_id"] not in related:
+                    # URL-based remapping needs the unchanged identities of other shows too.
+                    updates.append((c["id"], {"episode_key": c.get("episode_key")}))
+                    continue
                 rule = by_id.get(c["rule_id"]) or SimpleNamespace(**stored[c["rule_id"]])
                 updates.append(
                     (

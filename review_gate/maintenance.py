@@ -98,7 +98,7 @@ class Maintenance:
         for row in data["torrent"]:
             key = url_keys.get(row["url"])
             rule = host_rules.get(row["bangumi_id"])
-            if rule:
+            if rule and (rule["official_title"].casefold().strip() == prefix[0] or relevant(key)):
                 key = (
                     self.parse(SimpleNamespace(**rule), row["name"], row["url"]).get("episode_key")
                     or key

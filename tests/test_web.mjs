@@ -79,3 +79,93 @@ test('another approval conflict displays the host detail without looping', async
   assert.equal(scheduled(), undefined);
   assert.equal(requests.length, 1);
 });
+
+function historyWithPendingRequest() {
+  const components = new Map();
+  runInNewContext(source, {
+    HTMLElement: class {},
+    customElements: { define: (name, component) => components.set(name, component) },
+    EventTarget,
+  });
+  const history = new (components.get('ab-plugin-subscription-review-history'))();
+  const elements = {
+    refresh: {}, all: {}, preview: {}, clear: {}, message: {},
+    episodes: { replaceChildren() {}, querySelectorAll() { return []; } },
+  };
+  let finish;
+  let requests = 0;
+  Object.assign(history, {
+    $: id => elements[id], rid: 51, isConnected: true,
+    host: { api: { get() { requests++; return new Promise(resolve => { finish = resolve; }); } } },
+  });
+  return { history, elements, finish: value => finish(value), requests: () => requests };
+}
+
+test('history shows progress immediately and repeated refresh shares the pending request', async () => {
+  const { history, elements, finish, requests } = historyWithPendingRequest();
+  const pending = history.load();
+  assert.match(elements.message.textContent, /正在加载/);
+  assert.equal(elements.refresh.disabled, true);
+  assert.equal(elements.all.disabled, true);
+  assert.equal(elements.preview.disabled, true);
+  await history.load();
+  assert.equal(requests(), 1);
+  finish({ episodes: [] });
+  await pending;
+  assert.equal(elements.message.textContent, '没有已下载历史。');
+  assert.equal(elements.refresh.disabled, false);
+  assert.equal(elements.all.disabled, false);
+  assert.equal(elements.preview.disabled, true);
+});
+
+test('a failed history request reports the error and permits a retry', async () => {
+  const { history, elements } = historyWithPendingRequest();
+  history.host.api.get = async () => { throw new Error('历史读取失败'); };
+  await history.load();
+  assert.equal(elements.message.textContent, '历史读取失败');
+  assert.equal(elements.refresh.disabled, false);
+  assert.equal(elements.preview.disabled, true);
+  history.host.api.get = async () => ({ episodes: [] });
+  await history.load();
+  assert.equal(elements.message.textContent, '没有已下载历史。');
+});
+
+test('a superseded preview error does not overwrite history loading feedback', async () => {
+  const { history, elements, finish } = historyWithPendingRequest();
+  elements.episodes.querySelectorAll = () => [{ value: '1' }];
+  let fail;
+  history.host.api.post = () => new Promise((resolve, reject) => { fail = reject; });
+  const preview = history.preview();
+  assert.match(elements.message.textContent, /正在预览/);
+  const loading = history.load();
+  fail(new Error('旧预览失败'));
+  await preview;
+  assert.match(elements.message.textContent, /正在加载/);
+  assert.equal(elements.preview.disabled, true);
+  assert.equal(elements.clear.hidden, true);
+  finish({ episodes: [] });
+  await loading;
+});
+
+test('changing episodes while preview is pending allows a fresh preview without accepting the old one', async () => {
+  const { history, elements } = historyWithPendingRequest();
+  let selected = [{ value: '1' }];
+  elements.episodes.querySelectorAll = () => selected;
+  const pending = [];
+  history.host.api.post = () => new Promise(resolve => pending.push(resolve));
+  const first = history.preview();
+  selected = [{ value: '1' }, { value: '2' }];
+  history.invalidate();
+  assert.equal(elements.preview.disabled, false);
+  const second = history.preview();
+  pending[0]({ preview_token: 'stale', title: '示例', episodes: [{label:'第1集'}], related_rules: [51] });
+  await first;
+  assert.equal(history.token, null);
+  assert.equal(elements.clear.hidden, true);
+  assert.equal(elements.preview.disabled, true);
+  pending[1]({ preview_token: 'fresh', title: '示例', episodes: [{label:'第1集'}, {label:'第2集'}], related_rules: [51] });
+  await second;
+  assert.equal(history.token, 'fresh');
+  assert.equal(elements.clear.hidden, false);
+  assert.equal(elements.preview.disabled, false);
+});
