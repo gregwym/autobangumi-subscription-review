@@ -28,6 +28,7 @@ from .batch import (
     parse_review_release,
     parsed_batch,
     project_batch,
+    reuse_parsed_releases,
 )
 from .feature import confirmed_features, dedicated_feed
 from .file_batch import FileBatches, numbered_title_aliases
@@ -454,6 +455,20 @@ class Bridge40:
             async with Database() as db:
                 rules = await db.bangumi.search_all()
                 by_id = {r.id: r for r in rules if not r.deleted}
+                alternatives = {}
+                for rule in rules:
+                    if not rule.deleted and not rule.archived:
+                        alternatives.setdefault(rule.official_title, set()).add(
+                            (rule.season, _normalize_group_name(rule.group_name))
+                        )
+                repairable = set()
+                for rule in by_id.values():
+                    group = _normalize_group_name(rule.group_name)
+                    if any(
+                        season != rule.season and other_group != group
+                        for season, other_group in alternatives.get(rule.official_title, ())
+                    ):
+                        repairable.add(rule.id)
                 for torrent in await db.torrent.search_all():
                     candidate = known.get((torrent.bangumi_id, torrent.url))
                     old = by_id.get(torrent.bangumi_id)
@@ -465,6 +480,7 @@ class Bridge40:
                             and old.official_title.casefold().strip() != title
                         )
                         or not old
+                        or old.id not in repairable
                         or not candidate
                         or candidate["status"] != "held"
                     ):
@@ -746,8 +762,28 @@ class Bridge40:
                 is None
             )
 
+    @reuse_parsed_releases
     async def sync_history(self, rid=None, *, inspect_files=False):
+        while not await self._sync_history(rid, inspect_files=inspect_files):
+            # The first pass already spent this tick's network budget.
+            inspect_files = False
+
+    async def _sync_history(self, rid, *, inspect_files):
         from module.database import Database
+
+        async def read_catalog():
+            async with Database() as db:
+                rules = await db.bangumi.search_all()
+                history = await db.torrent.search_all()
+                sources = {rss.id: dedicated_feed(rss.url) for rss in await db.rss.search_all()}
+            return rules, history, sources
+
+        def source_snapshot(rules, history, sources):
+            return (
+                {r.id: r.model_dump() for r in rules},
+                {t.id: t.model_dump() for t in history},
+                sources,
+            )
 
         started = checkpoint = time.monotonic()
         stages = {}
@@ -775,10 +811,8 @@ class Bridge40:
         mark("associations")
         stages["association_lock_wait"] = round(lock_wait, 3)
         stages["associations"] = round(max(0, stages["associations"] - lock_wait), 3)
-        async with Database() as db:
-            rules = await db.bangumi.search_all()
-            history = await db.torrent.search_all()
-            sources = {rss.id: dedicated_feed(rss.url) for rss in await db.rss.search_all()}
+        rules, history, sources = await read_catalog()
+        source = source_snapshot(rules, history, sources)
         by_id = {r.id: r for r in rules if not r.deleted}
         retained = await self.store.candidates()
         mark("catalog")
@@ -797,13 +831,27 @@ class Bridge40:
         records = [(t.bangumi_id, self.torrent_data(t)) for t in history] + [
             (c["rule_id"], c) for c in retained
         ]
-        identified = confirmed_features(by_id, records, sources)
+
+        for name in dict.fromkeys(t["name"] for _, t in records):
+            await asyncio.to_thread(parse_review_release, name)
+        mark("title_parsing")
+        identified = await asyncio.to_thread(confirmed_features, by_id, records, sources)
         file_ranges = await self.file_batches.identify(
             by_id, records, sources, identified, network=inspect_files, mikan=self.mikan
         )
         mark("file_identification")
         async with self.lock:
             mark("write_lock_wait")
+            current = source_snapshot(*await read_catalog())
+            mark("source_check")
+            if current != source:
+                self.audit.emit(
+                    "history.sync.restart",
+                    rule_id=rid,
+                    seconds=round(time.monotonic() - started, 3),
+                    stages=stages,
+                )
+                return False
             retained = await self.store.candidates()
             self.features = {
                 key: value
@@ -890,6 +938,7 @@ class Bridge40:
                 writes=["plugin rules/candidates/episode identities"],
                 grants_approval=False,
             )
+        return True
 
     async def health(self):
         from module.conf import VERSION, settings

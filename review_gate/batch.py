@@ -1,5 +1,7 @@
 """Compatibility for numbered releases and bounded TV packs on AB 4.0.0."""
 
+import contextvars
+import functools
 import re
 import unicodedata
 from dataclasses import replace
@@ -28,7 +30,34 @@ def parser_name(name):
     return SPACED_REVISION.sub(r"\1\2", name)
 
 
+_parsed_releases = contextvars.ContextVar("review_parsed_releases", default=None)
+
+
+def reuse_parsed_releases(fn):
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        from module.parser.analyser.selector import parser_engine_snapshot
+
+        with parser_engine_snapshot():
+            token = _parsed_releases.set({})
+            try:
+                return await fn(*args, **kwargs)
+            finally:
+                _parsed_releases.reset(token)
+
+    return run
+
+
 def parse_review_release(name):
+    parsed = _parsed_releases.get()
+    if parsed is None:
+        return _parse_review_release(name)
+    if name not in parsed:
+        parsed[name] = _parse_review_release(name)
+    return parsed[name]
+
+
+def _parse_review_release(name):
     """Rewrite only literal, numbered release syntax for AB's parser."""
     from module.parser.analyser.selector import parse_configured_release_title
     from module.parser.analyser.tokenizer.result import ReleaseKind
