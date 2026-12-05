@@ -260,3 +260,30 @@ async def test_specials_keep_subtitles_and_contents_separately_selectable(
     assert plugin.test_send.await_count == 1
     [sent] = [c for c in await plugin.store.candidates(rule.id) if c["status"] == "delivered"]
     assert sent["feature"] and sent["subtitle"] == "GB"
+
+
+async def test_other_show_history_preserves_verified_pack_metadata(plugin, rule, api):
+    from module.database import Database
+    from module.models import Bangumi, RSSItem, Torrent
+
+    _, digest = metainfo(FILES)
+    url = f"https://mikanani.me/Download/20260101/{digest}.torrent"
+    await plugin.store.save_file_list(digest, FILES)
+    async with Database() as db:
+        rss = RSSItem(url="https://mikanani.me/RSS/Bangumi?bangumiId=123&subgroupid=987")
+        other = Bangumi(official_title="Other Show", title_raw="Other Show", season=1)
+        db.add(rss)
+        db.add(other)
+        rule.rss_link = rss.url
+        db.add(rule)
+        await db.session.flush()
+        db.add(Torrent(name=NAME, url=url, rss_id=rss.id, bangumi_id=rule.id, downloaded=True))
+        await db.commit()
+    await plugin.bridge.sync_history()
+    before = plugin.bridge.maintenance().history(rule.id)
+    assert before["episodes"][0]["selection"] == "batch:1:2"
+    response = await api.get(f"/review/rules/{other.id}/history")
+    assert response.status_code == 200
+    assert response.json()["episodes"] == []
+    assert plugin.bridge.maintenance().history(rule.id) == before
+    assert (await plugin.store.candidates(rule.id))[0]["episode_end"] == 2

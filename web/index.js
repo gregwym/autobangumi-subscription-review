@@ -323,7 +323,12 @@ class History extends HTMLElement {
   }
   invalidate() {this.serial = (this.serial || 0) + 1; this.token = null; this.$('clear').hidden = true; this.$('message').textContent = '';}
   async load() {
+    if (this.loading) return;
+    this.loading = true;
     this.invalidate(); this.$('preview').disabled = true;
+    this.$('refresh').disabled = true; this.$('all').disabled = true;
+    this.$('episodes').replaceChildren();
+    this.$('message').textContent = '正在加载下载历史，请稍候…';
     try {
       const data = await this.host.api.get(`rules/${this.rid}/history`);
       if (!this.isConnected) return;
@@ -338,18 +343,21 @@ class History extends HTMLElement {
       this.$('preview').disabled = !data.episodes.length;
       this.$('message').textContent = data.episodes.length ? `共 ${data.episodes.length} 条下载历史。包括同番其他字幕组和已删除规则的记录。` : '没有已下载历史。';
     } catch (e) {this.$('message').textContent = e.message || String(e);}
+    finally {this.loading = false; this.$('refresh').disabled = false; this.$('all').disabled = false;}
   }
   async preview() {
     const episodes = [...this.$('episodes').querySelectorAll('input:checked')].map(i => JSON.parse(i.value));
     if (!episodes.length) {this.$('message').textContent = '请先勾选记录。'; return;}
+    this.invalidate();
     this.$('preview').disabled = true; const serial = this.serial;
+    this.$('message').textContent = '正在预览清除范围，请稍候…';
     try {
       const data = await this.host.api.post(`rules/${this.rid}/history/preview`, {episodes});
       if (!this.isConnected || serial !== this.serial) return;
       this.token = data.preview_token; this.$('clear').hidden = false;
       this.$('message').textContent = `将清除「${data.title}」${data.episodes.map(e => e.label).join('、')}的历史，并将 ${data.related_rules.length} 条相关规则转为待审核。确认后备份并清除。`;
-    } catch (e) {this.$('message').textContent = e.message || String(e);}
-    finally {this.$('preview').disabled = false;}
+    } catch (e) {if (this.isConnected && serial === this.serial) this.$('message').textContent = e.message || String(e);}
+    finally {if (serial === this.serial) this.$('preview').disabled = false;}
   }
   async clear() {
     if (!this.token || this.busy) return;

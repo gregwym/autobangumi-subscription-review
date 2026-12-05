@@ -329,7 +329,7 @@ class SubscriptionReview(Plugin):
         @router.get("/rules/{rid}/history")
         async def history(rid: int):
             try:
-                await self.bridge.sync_history()
+                await self.bridge.sync_history(rid)
                 return await asyncio.to_thread(self.bridge.maintenance().history, rid)
             except ValueError as e:
                 raise HTTPException(409, str(e)) from e
@@ -337,7 +337,7 @@ class SubscriptionReview(Plugin):
         @router.post("/rules/{rid}/history/preview")
         async def history_preview(rid: int, body: HistoryRequest):
             try:
-                await self.bridge.sync_history()
+                await self.bridge.sync_history(rid)
                 async with self.bridge.lock:
                     receipt = await asyncio.to_thread(
                         self.bridge.maintenance().preview, rid, body.episodes
