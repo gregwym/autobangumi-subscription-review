@@ -28,6 +28,7 @@ from .batch import (
     parse_review_release,
     parsed_batch,
     project_batch,
+    reuse_parsed_releases,
 )
 from .feature import confirmed_features, dedicated_feed
 from .file_batch import FileBatches, numbered_title_aliases
@@ -454,6 +455,20 @@ class Bridge40:
             async with Database() as db:
                 rules = await db.bangumi.search_all()
                 by_id = {r.id: r for r in rules if not r.deleted}
+                alternatives = {}
+                for rule in rules:
+                    if not rule.deleted and not rule.archived:
+                        alternatives.setdefault(rule.official_title, set()).add(
+                            (rule.season, _normalize_group_name(rule.group_name))
+                        )
+                repairable = set()
+                for rule in by_id.values():
+                    group = _normalize_group_name(rule.group_name)
+                    if any(
+                        season != rule.season and other_group != group
+                        for season, other_group in alternatives.get(rule.official_title, ())
+                    ):
+                        repairable.add(rule.id)
                 for torrent in await db.torrent.search_all():
                     candidate = known.get((torrent.bangumi_id, torrent.url))
                     old = by_id.get(torrent.bangumi_id)
@@ -465,6 +480,7 @@ class Bridge40:
                             and old.official_title.casefold().strip() != title
                         )
                         or not old
+                        or old.id not in repairable
                         or not candidate
                         or candidate["status"] != "held"
                     ):
@@ -746,6 +762,7 @@ class Bridge40:
                 is None
             )
 
+    @reuse_parsed_releases
     async def sync_history(self, rid=None, *, inspect_files=False):
         from module.database import Database
 
@@ -797,7 +814,11 @@ class Bridge40:
         records = [(t.bangumi_id, self.torrent_data(t)) for t in history] + [
             (c["rule_id"], c) for c in retained
         ]
-        identified = confirmed_features(by_id, records, sources)
+
+        for name in dict.fromkeys(t["name"] for _, t in records):
+            await asyncio.to_thread(parse_review_release, name)
+        mark("title_parsing")
+        identified = await asyncio.to_thread(confirmed_features, by_id, records, sources)
         file_ranges = await self.file_batches.identify(
             by_id, records, sources, identified, network=inspect_files, mikan=self.mikan
         )

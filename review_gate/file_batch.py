@@ -404,11 +404,13 @@ class FileBatches:
                 self.retry_at.pop(digest, None)
             if inspect_movie or inspect_special:
                 identify = movie_contents if inspect_movie else special_contents
-                content = identify(cache[digest], release, rule)
+                content = await asyncio.to_thread(identify, cache[digest], release, rule)
                 if content:
                     proofs[key] = content
                 continue
-            span = episode_range(cache[digest], name, rule, numbered_aliases=aliases)
+            span = await asyncio.to_thread(
+                episode_range, cache[digest], name, rule, numbered_aliases=aliases
+            )
             if span:
                 proofs[key] = FileContents(span)
         return proofs
