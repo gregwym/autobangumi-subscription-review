@@ -84,3 +84,50 @@ async def test_api_logs_mutation_scope_without_preview_receipt(plugin, rule, cap
     assert any(
         r["event"] == "api.start" and r["params"]["rid"] == str(rule.id) for r in events(caplog)
     )
+
+
+async def test_history_logs_stages_and_lock_wait_without_release_data(
+    plugin, rule, api, caplog, monkeypatch
+):
+    import asyncio
+
+    from module.database import Database
+
+    torrent = release(2, url="https://example.test/private?token=do-not-log")
+    torrent.bangumi_id = rule.id
+    torrent.downloaded = True
+    async with Database() as db:
+        db.add(torrent)
+        await db.commit()
+    caplog.set_level(logging.INFO)
+    waiting = asyncio.Event()
+    original = plugin.bridge.repair_associations
+
+    async def repair(title):
+        waiting.set()
+        return await original(title)
+
+    monkeypatch.setattr(plugin.bridge, "repair_associations", repair)
+    await plugin.bridge.lock.acquire()
+    request = asyncio.create_task(api.get(f"/review/rules/{rule.id}/history"))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await asyncio.sleep(0.04)
+    finally:
+        plugin.bridge.lock.release()
+    response = await request
+    assert response.status_code == 200
+    assert [r["episode"] for r in response.json()["episodes"]] == [2]
+    rows = events(caplog)
+    start = next(r for r in rows if r["event"] == "api.start")
+    sync = next(r for r in rows if r["event"] == "history.sync")
+    finish = next(r for r in rows if r["event"] == "api.finish")
+    assert start["run"] == sync["run"] == finish["run"]
+    assert start["method"] == "GET" and finish["status"] == 200
+    assert sync["rule_id"] == rule.id
+    assert sync["stages"]["association_lock_wait"] >= 0.02
+    assert all(v >= 0 for v in sync["stages"].values())
+    assert abs(sum(sync["stages"].values()) - sync["seconds"]) <= 0.01
+    assert finish["seconds"] >= sync["seconds"] - 0.002
+    assert "do-not-log" not in caplog.text and torrent.name not in caplog.text
+    assert plugin.test_send.await_count == 0

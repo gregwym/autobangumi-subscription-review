@@ -56,7 +56,7 @@ class Audit:
                 handler = super().get_route_handler()
 
                 async def handle(request):
-                    if request.method == "GET":
+                    if request.method == "GET" and not self.path.endswith("/history"):
                         return await handler(request)
                     token = _run.set(secrets.token_hex(6))
                     started = time.monotonic()
