@@ -834,6 +834,8 @@ class Bridge40:
             updates = []
             for c in await self.store.candidates():
                 if related is not None and c["rule_id"] not in related:
+                    # URL-based remapping needs the unchanged identities of other shows too.
+                    updates.append((c["id"], {"episode_key": c.get("episode_key")}))
                     continue
                 rule = by_id.get(c["rule_id"]) or SimpleNamespace(**stored[c["rule_id"]])
                 updates.append(

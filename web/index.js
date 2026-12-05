@@ -321,7 +321,7 @@ class History extends HTMLElement {
     this.$('clear').onclick = () => this.clear();
     this.load();
   }
-  invalidate() {this.serial = (this.serial || 0) + 1; this.token = null; this.$('clear').hidden = true; this.$('message').textContent = '';}
+  invalidate() {this.serial = (this.serial || 0) + 1; this.token = null; this.$('clear').hidden = true; this.$('message').textContent = ''; this.$('preview').disabled = !!(this.loading || this.busy) || !this.$('episodes').querySelectorAll('input').length;}
   async load() {
     if (this.loading) return;
     this.loading = true;

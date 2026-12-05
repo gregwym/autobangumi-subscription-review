@@ -146,3 +146,26 @@ test('a superseded preview error does not overwrite history loading feedback', a
   finish({ episodes: [] });
   await loading;
 });
+
+test('changing episodes while preview is pending allows a fresh preview without accepting the old one', async () => {
+  const { history, elements } = historyWithPendingRequest();
+  let selected = [{ value: '1' }];
+  elements.episodes.querySelectorAll = () => selected;
+  const pending = [];
+  history.host.api.post = () => new Promise(resolve => pending.push(resolve));
+  const first = history.preview();
+  selected = [{ value: '1' }, { value: '2' }];
+  history.invalidate();
+  assert.equal(elements.preview.disabled, false);
+  const second = history.preview();
+  pending[0]({ preview_token: 'stale', title: '示例', episodes: [{label:'第1集'}], related_rules: [51] });
+  await first;
+  assert.equal(history.token, null);
+  assert.equal(elements.clear.hidden, true);
+  assert.equal(elements.preview.disabled, true);
+  pending[1]({ preview_token: 'fresh', title: '示例', episodes: [{label:'第1集'}, {label:'第2集'}], related_rules: [51] });
+  await second;
+  assert.equal(history.token, 'fresh');
+  assert.equal(elements.clear.hidden, false);
+  assert.equal(elements.preview.disabled, false);
+});

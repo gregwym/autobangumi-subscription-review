@@ -484,3 +484,51 @@ async def test_history_api_keeps_review_downloads_with_native_false_flags(plugin
     assert [row["episode"] for row in data["episodes"]] == list(range(13, 23))
     assert sum(row["host_records"] for row in data["episodes"]) == 7
     assert sum(row["review_records"] for row in data["episodes"]) == 10
+
+
+@pytest.mark.parametrize("preview", [False, True])
+async def test_scoped_history_preserves_other_show_records_sharing_urls(plugin, rule, api, preview):
+    from module.database import Database
+    from module.models import Bangumi
+
+    await add_history(plugin, rule)
+    async with Database() as db:
+        other = Bangumi(official_title="Other Show", title_raw="Other Show", season=1)
+        db.add(other)
+        await db.commit()
+    for ep in (6, 7):
+        torrent = release(ep)
+        await plugin.bridge.capture(rule, torrent)
+        cid = await plugin.bridge.capture(other, torrent)
+        candidate = await plugin.store.candidate(cid)
+        if ep == 6:
+            await plugin.store.reserve(candidate)
+            await plugin.store.mark(cid, "retry")
+            retry_id = cid
+        else:
+            await plugin.store.call(
+                lambda db: db.execute(
+                    "INSERT INTO delivered VALUES(?,?)",
+                    (candidate["episode_key"], candidate["url"]),
+                )
+            )
+    await plugin.bridge.sync_history()
+
+    def records():
+        with sqlite3.connect(plugin.store.path) as db:
+            return {
+                table: list(db.execute(f"SELECT * FROM {table} ORDER BY episode_key"))
+                for table in ("delivered", "reservations")
+            }
+
+    before = records()
+    response = (
+        await api.post(f"/review/rules/{rule.id}/history/preview", json={"episodes": [1]})
+        if preview
+        else await api.get(f"/review/rules/{rule.id}/history")
+    )
+    assert response.status_code == 200, response.text
+    assert records() == before
+    assert (await plugin.store.candidate(retry_id))["status"] == "retry"
+    assert [r["episode"] for r in plugin.bridge.maintenance().history(other.id)["episodes"]] == [7]
+    plugin.test_send.assert_not_called()
