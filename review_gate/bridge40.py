@@ -445,7 +445,9 @@ class Bridge40:
         from module.database import Database
         from module.database.bangumi import _normalize_group_name
 
+        requested = time.monotonic()
         async with self.lock:
+            lock_wait = time.monotonic() - requested
             known = {(c["rule_id"], c["url"]): c for c in await self.store.candidates()}
             backup = None
             repaired = []
@@ -503,6 +505,7 @@ class Bridge40:
                 await db.commit()
             if repaired:
                 self.audit.emit("maintenance.associations", repaired=repaired, backup=str(backup))
+        return lock_wait
 
     @staticmethod
     def rule_data(rule):
@@ -746,6 +749,15 @@ class Bridge40:
     async def sync_history(self, rid=None, *, inspect_files=False):
         from module.database import Database
 
+        started = checkpoint = time.monotonic()
+        stages = {}
+
+        def mark(stage):
+            nonlocal checkpoint
+            now = time.monotonic()
+            stages[stage] = round(now - checkpoint, 3)
+            checkpoint = now
+
         title = None
         if rid is not None:
             async with Database() as db:
@@ -758,15 +770,21 @@ class Bridge40:
                 .casefold()
                 .strip()
             )
-        await self.repair_associations(title)
+        mark("target")
+        lock_wait = await self.repair_associations(title)
+        mark("associations")
+        stages["association_lock_wait"] = round(lock_wait, 3)
+        stages["associations"] = round(max(0, stages["associations"] - lock_wait), 3)
         async with Database() as db:
             rules = await db.bangumi.search_all()
             history = await db.torrent.search_all()
             sources = {rss.id: dedicated_feed(rss.url) for rss in await db.rss.search_all()}
         by_id = {r.id: r for r in rules if not r.deleted}
         retained = await self.store.candidates()
+        mark("catalog")
         # Series ownership needs the whole catalog; parsing and importing do not.
         await self.mikan.observe(by_id, history, inspect_files, retained)
+        mark("series")
         related = None
         if title is not None:
             stored = await self.store.rules()
@@ -783,7 +801,9 @@ class Bridge40:
         file_ranges = await self.file_batches.identify(
             by_id, records, sources, identified, network=inspect_files, mikan=self.mikan
         )
+        mark("file_identification")
         async with self.lock:
+            mark("write_lock_wait")
             retained = await self.store.candidates()
             self.features = {
                 key: value
@@ -809,6 +829,7 @@ class Bridge40:
                 if t.bangumi_id in by_id
             ]
             await self.store.import_history([self.rule_data(r) for r in by_id.values()], entries)
+            mark("import")
             shadows = []
             for c in retained:
                 owner = self.mikan.owners.get(c["url"])
@@ -854,9 +875,15 @@ class Bridge40:
                     )
                 )
             await self.store.refresh_metadata(updates)
+            mark("metadata")
+            seconds = round(time.monotonic() - started, 3)
             self.audit.emit(
                 "history.sync",
-                level=logging.DEBUG,
+                level=logging.INFO if rid is not None or seconds >= 1 else logging.DEBUG,
+                rule_id=rid,
+                inspect_files=inspect_files,
+                seconds=seconds,
+                stages=stages,
                 rules=len(by_id),
                 history=len(history),
                 candidates=len(updates),
